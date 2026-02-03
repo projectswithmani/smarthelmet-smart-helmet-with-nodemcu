@@ -1,0 +1,212 @@
+#include <ESP8266WiFi.h>
+#include <WiFiClientSecure.h>
+
+/* ================= WIFI ================= */
+const char* ssid = "pwm";
+const char* password = "12345678";
+
+/* ================= TELEGRAM ================= */
+#define BOT_TOKEN "8572834081:AAFe5wkQtN1z4_slsiKsPNdkUi6SCNhNxG0"
+#define CHAT_ID  "1937453797"
+
+/* ================= PINS ================= */
+#define ALCOHOL_SENSOR A0
+#define VIBRATION_PIN  D0
+#define MOTOR_IN1      D5
+#define MOTOR_IN2      D6
+#define MOTOR_ENA      D7
+#define PUSH_BUTTON    D3
+#define LED_PIN        D4
+#define BUZZER_PIN     D8
+
+/* ================= CONFIG ================= */
+#define ALCOHOL_THRESHOLD 950
+#define SERIAL_INTERVAL   2000
+#define TELEGRAM_INTERVAL 5000
+
+String passkey = "78470";
+
+/* ================= STATE ================= */
+bool vehicleRunning   = false;
+bool accidentDetected = false;
+
+unsigned long lastSerialTime  = 0;
+unsigned long lastTelegramChk = 0;
+
+/* ================= SETUP ================= */
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(ALCOHOL_SENSOR, INPUT);
+  pinMode(VIBRATION_PIN, INPUT);
+  pinMode(MOTOR_IN1, OUTPUT);
+  pinMode(MOTOR_IN2, OUTPUT);
+  pinMode(MOTOR_ENA, OUTPUT);
+  pinMode(PUSH_BUTTON, INPUT_PULLUP);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  stopMotor(true);
+
+  Serial.println("SYSTEM BOOTING");
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+  }
+
+  Serial.println("\nWIFI CONNECTED");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+
+  beep(2, 150);
+  sendTelegramMessage("System Online");
+}
+
+/* ================= LOOP ================= */
+void loop() {
+  unsigned long now = millis();
+
+  int alcoholValue = analogRead(ALCOHOL_SENSOR);
+  int vibrationVal = digitalRead(VIBRATION_PIN);
+
+  /* -------- SERIAL LOG -------- */
+  if (now - lastSerialTime >= SERIAL_INTERVAL) {
+    lastSerialTime = now;
+    Serial.print("ALCOHOL=");
+    Serial.print(alcoholValue);
+    Serial.print(" | VIB=");
+    Serial.print(vibrationVal);
+    Serial.print(" | MOTOR=");
+    Serial.print(vehicleRunning ? "ON" : "OFF");
+    Serial.print(" | ACCIDENT=");
+    Serial.println(accidentDetected ? "YES" : "NO");
+  }
+
+  /* -------- ALCOHOL SAFETY -------- */
+  if (alcoholValue > ALCOHOL_THRESHOLD && vehicleRunning) {
+    Serial.println("ALCOHOL DETECTED - MOTOR STOPPED");
+    stopMotor(false);
+    beep(3, 200);
+    sendTelegramMessage("Alcohol detected. Vehicle stopped.");
+  }
+
+  /* -------- ACCIDENT DETECTION (INSTANT) -------- */
+  if (vibrationVal == HIGH && vehicleRunning) {
+    Serial.println("ACCIDENT DETECTED");
+    accidentDetected = true;
+    stopMotor(false);
+    beep(5, 100);
+    sendTelegramMessage("Accident detected. Vehicle stopped.");
+  }
+
+  /* -------- BUTTON -------- */
+  static bool lastBtn = HIGH;
+  bool btn = digitalRead(PUSH_BUTTON);
+
+  if (lastBtn == HIGH && btn == LOW) {
+    tryStartVehicle();
+    delay(200);
+  }
+  lastBtn = btn;
+
+  /* -------- TELEGRAM -------- */
+  if (now - lastTelegramChk >= TELEGRAM_INTERVAL) {
+    lastTelegramChk = now;
+    checkTelegram();
+  }
+}
+
+/* ================= FUNCTIONS ================= */
+
+void tryStartVehicle() {
+  int alcoholValue = analogRead(ALCOHOL_SENSOR);
+
+  Serial.print("START REQUEST | ALCOHOL=");
+  Serial.println(alcoholValue);
+
+  if (alcoholValue > ALCOHOL_THRESHOLD) {
+    Serial.println("START BLOCKED - ALCOHOL HIGH");
+    beep(2, 300);
+    sendTelegramMessage("Start blocked. Alcohol level high.");
+    return;
+  }
+
+  accidentDetected = false;
+  startMotor();
+}
+
+void startMotor() {
+  if (vehicleRunning) return;
+
+  vehicleRunning = true;
+
+  digitalWrite(MOTOR_IN1, HIGH);
+  digitalWrite(MOTOR_IN2, LOW);
+  analogWrite(MOTOR_ENA, 255);
+  digitalWrite(LED_PIN, HIGH);
+
+  Serial.println("MOTOR STARTED");
+  beep(2, 100);
+  sendTelegramMessage("Vehicle started");
+}
+
+void stopMotor(bool silent) {
+  vehicleRunning = false;
+
+  digitalWrite(MOTOR_IN1, LOW);
+  digitalWrite(MOTOR_IN2, LOW);
+  analogWrite(MOTOR_ENA, 0);
+  digitalWrite(LED_PIN, LOW);
+
+  Serial.println("MOTOR STOPPED");
+  if (!silent) beep(1, 500);
+}
+
+void checkTelegram() {
+  WiFiClientSecure client;
+  client.setInsecure();
+
+  if (!client.connect("api.telegram.org", 443)) return;
+
+  String url = "/bot" + String(BOT_TOKEN) + "/getUpdates?offset=-1&limit=1";
+  client.print("GET " + url + " HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
+
+  unsigned long t = millis();
+  while (!client.available()) {
+    if (millis() - t > 800) return;
+  }
+
+  String res = client.readString();
+
+  if (res.indexOf("start") != -1 || res.indexOf(passkey) != -1) {
+    tryStartVehicle();
+  }
+
+  if (res.indexOf("stop") != -1) {
+    stopMotor(false);
+    sendTelegramMessage("Vehicle stopped by command");
+  }
+}
+
+void sendTelegramMessage(String msg) {
+  WiFiClientSecure c;
+  c.setInsecure();
+  if (!c.connect("api.telegram.org", 443)) return;
+
+  String url = "/bot" + String(BOT_TOKEN) +
+               "/sendMessage?chat_id=" + CHAT_ID +
+               "&text=" + msg;
+
+  c.print("GET " + url + " HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
+}
+
+void beep(int count, int duration) {
+  for (int i = 0; i < count; i++) {
+    digitalWrite(BUZZER_PIN, HIGH);
+    delay(duration);
+    digitalWrite(BUZZER_PIN, LOW);
+    delay(duration);
+  }
+}
